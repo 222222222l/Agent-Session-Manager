@@ -4,8 +4,10 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { AdapterRegistry } from './registry.js';
 import { SessionStore } from './store.js';
-import { inside, walk, readStable, putObject, readObject, identity, writeNewDirectory } from './files.js';
-import { validateDocument, type Capture, type SourceConfig, type Diagnostic, type ResumePlan } from './model.js';
+import { inside, walk, readStable, putObject, readObject, hash, identity, writeNewDirectory, ObjectChecksumMismatch } from './files.js';
+import { validateDocument, type Capture, type SourceConfig, type StoredSession, type Diagnostic, type ResumePlan,
+  type HandoffRequest, type HandoffEnvelope, type HandoffScope, type HandoffCheckResult } from './model.js';
+import { checkHandoffEnvelope, encodeHandoff } from './handoff.js';
 import { convertDocument, TXCRIPT_VERSION } from './integrations/txcript.js';
 
 export async function discoverSources(registry: AdapterRegistry, homeDir = homedir()): Promise<{ adapterId: string; root: string; exists: boolean }[]> {
@@ -64,6 +66,65 @@ export class SessionManager {
   async raw(sessionId: string): Promise<Buffer> {
     const session = this.store.get(sessionId);
     return readObject(this.store.root, this.store.capture(session.captureId).rawHash);
+  }
+  async handoff(sessionId: string, request: HandoffRequest): Promise<HandoffEnvelope> {
+    const session = this.store.get(sessionId);
+    const capture = this.store.capture(session.captureId);
+    if (capture.sourceId !== session.sourceId || capture.status !== 'parsed') throw new Error('Mismatched capture');
+    const adapter = this.registry.get(session.adapterId);
+    const envelope = encodeHandoff(session.id, session.sourceId, capture.rawHash,
+      adapter.capabilities.resume && !!adapter.planResume, request);
+    await readObject(this.store.root, capture.rawHash);
+    return envelope;
+  }
+  async checkHandoff(input: unknown, scope: HandoffScope): Promise<HandoffCheckResult> {
+    const envelope = checkHandoffEnvelope(input, scope);
+    if ('status' in envelope) return envelope;
+    let session: StoredSession;
+    let source: SourceConfig | undefined;
+    try {
+      source = this.store.source(envelope.sourceId);
+      session = this.store.get(envelope.sessionId);
+      if (!source || source.id !== envelope.sourceId || session.sourceId !== source.id ||
+          session.adapterId !== source.adapterId || session.id !== envelope.sessionId ||
+          session.id !== identity(source.id, session.document.nativeId)) {
+        return { status: 'rejected', reason: 'session-unavailable' };
+      }
+    } catch { return { status: 'rejected', reason: 'session-unavailable' }; }
+
+    let capture: Capture;
+    try {
+      capture = this.store.capture(session.captureId);
+      if (capture.sourceId !== source.id || capture.status !== 'parsed' || capture.id !== session.captureId) {
+        return { status: 'rejected', reason: 'capture-unavailable' };
+      }
+    } catch { return { status: 'rejected', reason: 'capture-unavailable' }; }
+    if (capture.rawHash !== envelope.originRevision) return { status: 'rejected', reason: 'stale-revision' };
+    try { await readObject(this.store.root, capture.rawHash); }
+    catch (error) {
+      return { status: 'rejected',
+        reason: error instanceof ObjectChecksumMismatch ? 'archive-checksum-mismatch' : 'archive-object-unavailable' };
+    }
+    const resume = await this.handoffResumeSuggestion(envelope, session, capture, source);
+    try {
+      if (this.store.get(session.id).captureId !== capture.id) return { status: 'rejected', reason: 'stale-revision' };
+    } catch { return { status: 'rejected', reason: 'session-unavailable' }; }
+    if (Date.parse(envelope.expiry) <= Date.now()) return { status: 'rejected', reason: 'expired' };
+    return { status: 'accepted', historyAvailable: true, resume };
+  }
+  private async handoffResumeSuggestion(envelope: HandoffEnvelope, session: StoredSession, capture: Capture,
+    source: SourceConfig): Promise<Extract<HandoffCheckResult, { status: 'accepted' }>['resume']> {
+    const adapter = this.registry.list().find(candidate => candidate.id === session.adapterId);
+    if (!adapter) return { suggested: false, reason: 'adapter-unavailable' };
+    if (adapter.version !== capture.adapterVersion) return { suggested: false, reason: 'adapter-version-changed' };
+    if (!envelope.capabilities.resumePlan || !adapter.capabilities.resume || !adapter.planResume) {
+      return { suggested: false, reason: 'resume-capability-unavailable' };
+    }
+    try {
+      const bytes = await readStable(source.root, capture.relativePath);
+      if (hash(bytes) !== capture.rawHash) return { suggested: false, reason: 'native-source-changed' };
+    } catch { return { suggested: false, reason: 'native-source-unavailable' }; }
+    return { suggested: true };
   }
   async resume(sessionId: string, overrideCwd?: string): Promise<ResumePlan> {
     const session = this.store.get(sessionId);

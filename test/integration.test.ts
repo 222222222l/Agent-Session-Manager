@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runCli } from '../src/cli-main.js';
 import txcript from 'txcript';
-import { builtinRegistry, AdapterRegistry, SessionStore, SessionManager, createBackup, verifyBackup, restoreBackup } from '../src/index.js';
-import { hash, writeNewDirectory } from '../src/files.js';
+import { builtinRegistry, AdapterRegistry, SessionStore, SessionManager, createBackup, verifyBackup, restoreBackup,
+  type HandoffEnvelope, type HandoffScope } from '../src/index.js';
+import { hash, identity, writeNewDirectory } from '../src/files.js';
 
 const now = '2026-10-03T10:00:00.000Z';
 function claude(id = 'shared-id', cwd = '/example/project'): string {
@@ -175,6 +176,57 @@ test('backup verifies and restores into a fresh manager with identical raw evide
   } finally { store.close(); }
   await assert.rejects(restoreBackup(backup, restored), /already exists/);
 });
+test('ASM-SW0 keeps same-ID profiles, original digests and conversion losses associated after restore', async t => {
+  const c = await setup(t);
+  function record(content: string): string {
+    return JSON.stringify({ type: 'user', uuid: 'u1', sessionId: 'shared-id', timestamp: now, message: { role: 'user', content } });
+  }
+  // Golden SHA-256 values include the original line endings and the unrecognized native record.
+  const profiles = [
+    { id: 'alpha', raw: record('alpha') + '\r\n{"type":"future-native-state","marker":"raw-only"}\r\n',
+      digest: 'c222b96d6c031b848bae0adafa16540a156b795b6e73f225f36f6d7c831b61bc',
+      warnings: ['derived-view', 'lossy-conversion', 'unknown-records'] },
+    { id: 'beta', raw: record('beta') + '\n',
+      digest: 'cc2c1e16bad2c9ce9c0fae61f8bfafeac15543888282170bbe8b69c714e18757',
+      warnings: ['derived-view', 'lossy-conversion'] },
+  ];
+  for (const profile of profiles) {
+    const root = path.join(c.source, profile.id);
+    await mkdir(root);
+    await writeFile(path.join(root, 'session.jsonl'), profile.raw);
+    assert.equal((await c.manager.scan({ id: profile.id, adapterId: 'claude_code', root })).imported, 1);
+  }
+  const backup = path.join(c.root, 'backup');
+  await createBackup(c.store, backup);
+  const { manifest } = await verifyBackup(backup);
+  assert.deepEqual(manifest.objects.map(obj => obj.hash).sort(), profiles.map(profile => profile.digest).sort());
+  await rm(c.source, { recursive: true });
+  const restored = path.join(c.root, 'restored');
+  await restoreBackup(backup, restored);
+  const store = new SessionStore(restored);
+  try {
+    const manager = new SessionManager(store, c.registry);
+    const sessions = store.list();
+    assert.equal(sessions.length, 2);
+    for (const profile of profiles) {
+      const session = sessions.find(s => s.sourceId === profile.id);
+      assert.ok(session);
+      assert.equal(session.document.nativeId, 'shared-id');
+      assert.equal(session.id, c.store.list().find(s => s.sourceId === profile.id)?.id);
+      assert.deepEqual(await manager.raw(session.id), Buffer.from(profile.raw));
+      const output = path.join(c.root, 'export-' + profile.id);
+      await manager.exportConversion(session.id, 'codex', output);
+      const report = JSON.parse(await readFile(path.join(output, 'report.json'), 'utf8'));
+      assert.equal(report.sourceSessionId, session.id);
+      assert.equal(report.rawHash, profile.digest);
+      assert.deepEqual(report.diagnostics.map((d: { code: string }) => d.code).sort(), profile.warnings);
+      const transcript = await readFile(path.join(output, 'transcript.txt'), 'utf8');
+      const projected = JSON.parse(txcript.toCommon(transcript, 'codex'));
+      assert.equal(projected.messages[0].content[0].text, profile.id);
+      assert.ok(!transcript.includes('raw-only'));
+    }
+  } finally { store.close(); }
+});
 test('tampered raw evidence and catalog fail before any restore publication', async t => {
   const c = await setup(t); await seed(c); const backup = path.join(c.root, 'backup');
   await createBackup(c.store, backup);
@@ -273,4 +325,161 @@ test('CLI contract gives nonzero status for parse failures and reports actual re
   assert.equal(JSON.parse(output.pop()!).captured, 1);
   assert.equal(await runCli(['adapters'], text => output.push(text)), 0);
   assert.equal(JSON.parse(output.pop()!).length, 4);
+});
+
+test('handoff v1 binds the current archive revision without sharing paths or text', async t => {
+  const c = await setup(t);
+  await seed(c);
+  const id = c.store.list()[0]!.id;
+  const input = { projectRef:'product', taskId:'task-1', lastReviewedEvidenceRef:'evidence-1',
+    artifactRefs:['asset2','asset1','asset2'], expiry:new Date(Date.now()+3600000).toISOString() };
+  const envelope = await c.manager.handoff(id, input);
+  assert.equal(envelope.originRevision, hash(claude()));
+  assert.equal(envelope.sourceId, 'laptop');
+  assert.deepEqual(envelope.artifactRefs, ['asset1','asset2']);
+  assert.doesNotMatch(JSON.stringify(envelope), /cache|example|shared-id|retained-original|session.jsonl|修复/);
+  let result = '';
+  await runCli(['handoff','--store',c.store.root,'--id',id,'--project','product','--task','task-1',
+    '--evidence','evidence-1','--artifact','asset1','--artifact','asset2','--expiry',input.expiry], text=>{result=text;});
+  assert.deepEqual(JSON.parse(result), envelope);
+  await assert.rejects(c.manager.handoff(id,{...input,expiry:'2000-01-01T00:00:00.000Z'}), /expiry/);
+  await assert.rejects(c.manager.handoff(id,{...input,artifactRefs:['file:///private']}), /reference/);
+  await assert.rejects(c.manager.handoff(id,{...input,artifactRefs:['sk-fixture-credential-placeholder']}), /credential/);
+  await seed(c, claude().replace('cache invalidation','cache refresh'));
+  assert.notEqual((await c.manager.handoff(id, input)).idempotencyKey, envelope.idempotencyKey);
+});
+
+async function handoffFixture(t: TestContext) {
+  const ctx = await setup(t);
+  await seed(ctx);
+  const envelope = await ctx.manager.handoff(ctx.store.list()[0]!.id, {
+    projectRef: 'project-1', taskId: 'task-1', lastReviewedEvidenceRef: 'approved-1',
+    artifactRefs: ['build-1'], expiry: new Date(Date.now() + 3600000).toISOString(),
+  });
+  const scope: HandoffScope = { sourceId: 'laptop', currentEvidenceRef: 'approved-1', expectedKey: envelope.idempotencyKey,
+    projectTask: { projectRef: 'project-1', taskId: 'task-1' } };
+  return { ...ctx, envelope, scope };
+}
+
+function rekey(envelope: HandoffEnvelope): HandoffEnvelope {
+  const { idempotencyKey, ...body } = envelope;
+  return { ...body, idempotencyKey: identity('handoff-v1', JSON.stringify(body)) };
+}
+
+test('handoff-check agrees on v1 keys across JSON key ordering and reads only the selected local profile', async t => {
+  const c = await handoffFixture(t);
+  const envelopeFile = path.join(c.root, 'envelope.json');
+  await writeFile(envelopeFile, JSON.stringify(Object.fromEntries(Object.entries(c.envelope).reverse())));
+  const invoke = async (...args: string[]) => {
+    let output = '';
+    const exit = await runCli(['handoff-check', '--envelope', envelopeFile, '--source', 'laptop',
+      '--expected-key', c.envelope.idempotencyKey, '--evidence', 'approved-1', ...args], data => { output = data; });
+    assert.doesNotMatch(output, /session\.jsonl|index\.sqlite|cache|example|retained-original-value|shared-id/);
+    return { exit, result: JSON.parse(output) };
+  };
+  const selected = ['--store', c.store.root, '--project', 'project-1', '--task', 'task-1'];
+  const accepted = { status: 'accepted', historyAvailable: true, resume: { suggested: true } };
+  assert.deepEqual(await invoke(...selected), { exit: 0, result: accepted });
+  assert.deepEqual(await invoke('--store', c.store.root), { exit: 0, result: accepted });
+  assert.deepEqual(await invoke(...selected, '--seen-key', c.envelope.idempotencyKey),
+    { exit: 0, result: { status: 'duplicate', reason: 'already-seen' } });
+  assert.deepEqual(await invoke(...selected), { exit: 0, result: accepted }); // Checking never records a receipt.
+  assert.deepEqual(await invoke('--store', c.store.root, '--project', 'project-1'),
+    { exit: 2, result: { status: 'rejected', reason: 'invalid-local-scope' } });
+  assert.deepEqual(await invoke(...selected, '--plugin', path.join(c.root, 'no-plugin.mjs')),
+    { exit: 2, result: { status: 'rejected', reason: 'invalid-local-scope' } });
+  const missing = path.join(c.root, 'missing-store');
+  assert.deepEqual(await invoke('--store', missing),
+    { exit: 2, result: { status: 'rejected', reason: 'store-unavailable' } });
+  assert.ok(!(await readdir(c.root)).includes('missing-store'));
+  const otherStore = new SessionStore(path.join(c.root, 'another-store'));
+  try {
+    await new SessionManager(otherStore, c.registry).scan({ id: 'another-profile', adapterId: 'claude_code', root: c.source });
+    assert.deepEqual(await invoke('--store', otherStore.root),
+      { exit: 2, result: { status: 'rejected', reason: 'session-unavailable' } });
+  } finally { otherStore.close(); }
+  const readOnly = new SessionStore(c.store.root, { readOnly: true });
+  try { assert.throws(() => readOnly.registerSource({ id: 'read-only-check', adapterId: 'claude_code', root: c.source }), /readonly/i); }
+  finally { readOnly.close(); }
+});
+
+test('handoff-check requires independent event, scope, evidence and expiry checks before local resolution', async t => {
+  const { manager, envelope, scope } = await handoffFixture(t);
+  const expired = rekey({ ...envelope, expiry: '2000-01-01T00:00:00.000Z' });
+  const forged = rekey({ ...envelope, artifactRefs: ['build-forged'] });
+  const credential = rekey({ ...envelope, artifactRefs: ['ghp_fixture_credential_placeholder'] });
+  const cases: Array<{ input: unknown; local?: HandoffScope; reason: string }> = [
+    { input: { ...envelope, schemaVersion: 2 }, reason: 'unsupported-version' },
+    { input: { ...envelope, authToken: 'fixture-private-value' }, reason: 'invalid-envelope' },
+    { input: { ...envelope, capabilities: { ...envelope.capabilities, cwd: '/private/path' } }, reason: 'invalid-envelope' },
+    { input: { ...envelope, unknowns: ['constructor', 'artifact-availability', 'evidence-approval'] }, reason: 'invalid-envelope' },
+    { input: credential, local: { ...scope, expectedKey: credential.idempotencyKey }, reason: 'invalid-envelope' },
+    { input: { ...envelope, taskId: 'changed' }, reason: 'checksum-mismatch' },
+    { input: { ...envelope, artifactRefs: ['build-1', 'build-1'] }, reason: 'checksum-mismatch' },
+    { input: forged, reason: 'event-key-mismatch' },
+    { input: envelope, local: { ...scope, sourceId: 'another-profile' }, reason: 'scope-mismatch' },
+    { input: envelope, local: { ...scope, projectTask: { projectRef: 'project-1', taskId: 'changed' } }, reason: 'scope-mismatch' },
+    { input: envelope, local: { ...scope, currentEvidenceRef: 'new-approval', seenKeys: [envelope.idempotencyKey] }, reason: 'evidence-mismatch' },
+    { input: expired, local: { ...scope, expectedKey: expired.idempotencyKey }, reason: 'expired' },
+  ];
+  for (const { input, local, reason } of cases) {
+    assert.deepEqual(await manager.checkHandoff(input, local ?? scope), { status: 'rejected', reason });
+  }
+});
+
+test('handoff-check rejects oversized, malformed, duplicate-member and non-regular files without echoing inputs', async t => {
+  const c = await handoffFixture(t);
+  const file = path.join(c.root, 'read-envelope.json');
+  const json = JSON.stringify(c.envelope);
+  const cases: Array<string | Buffer> = [
+    json + ' '.repeat(16 * 1024),
+    '{malformed-fixture-private',
+    '{"project\\u0052ef":"fixture-private",' + json.slice(1),
+    json.replace('"read":true', '"read":"fixture-private","read":true'),
+    Buffer.from([0xc0, 0xaf]),
+  ];
+  const rejectFile = async (input: string) => {
+    let result = '';
+    const exit = await runCli(['handoff-check', '--envelope', input, '--store', c.store.root,
+      '--source', 'laptop', '--expected-key', c.envelope.idempotencyKey, '--evidence', 'approved-1'], text => { result = text; });
+    assert.equal(exit, 2);
+    assert.deepEqual(JSON.parse(result), { status: 'rejected', reason: 'invalid-envelope-file' });
+  };
+  for (const contents of cases) {
+    await writeFile(file, contents);
+    await rejectFile(file);
+  }
+  await rejectFile(c.root);
+});
+
+test('handoff-check distinguishes stale capture, missing adapter, missing native source, and damaged archived evidence', async t => {
+  const { manager, store, registry, envelope, scope, source } = await handoffFixture(t);
+  const checked = async () => manager.checkHandoff(envelope, scope);
+  const accepted = (reason: string) => ({ status: 'accepted', historyAvailable: true, resume: { suggested: false, reason } });
+  const isolated = new AdapterRegistry();
+  assert.deepEqual(await new SessionManager(store, isolated).checkHandoff(envelope, scope), accepted('adapter-unavailable'));
+  const adapter = registry.get('claude_code');
+  isolated.register({ ...adapter, version: 'new-fixture-version' });
+  assert.deepEqual(await new SessionManager(store, isolated).checkHandoff(envelope, scope), accepted('adapter-version-changed'));
+  const restricted = new AdapterRegistry();
+  restricted.register({ ...adapter, capabilities: { read: true, resume: false } });
+  assert.deepEqual(await new SessionManager(store, restricted).checkHandoff(envelope, scope), accepted('resume-capability-unavailable'));
+  const noPlanning = new AdapterRegistry();
+  noPlanning.register({ ...adapter, planResume() { assert.fail('Handoff checks must never invoke the resume planner'); } });
+  assert.deepEqual(await new SessionManager(store, noPlanning).checkHandoff(envelope, scope),
+    { status: 'accepted', historyAvailable: true, resume: { suggested: true } });
+  const native = path.join(source, 'session.jsonl');
+  await writeFile(native, claude().replace('cache invalidation', 'cache replacement'));
+  assert.deepEqual(await checked(), accepted('native-source-changed'));
+  await rm(native);
+  assert.deepEqual(await checked(), accepted('native-source-unavailable'));
+  const object = path.join(store.root, 'objects', envelope.originRevision);
+  await rm(object);
+  assert.deepEqual(await checked(), { status: 'rejected', reason: 'archive-object-unavailable' });
+  await writeFile(object, 'modified-fixture-object');
+  assert.deepEqual(await checked(), { status: 'rejected', reason: 'archive-checksum-mismatch' });
+  await writeFile(object, claude());
+  await writeFile(native, claude().replace('cache invalidation', 'cache replacement'));
+  await manager.scan({ id: 'laptop', adapterId: 'claude_code', root: source });
+  assert.deepEqual(await checked(), { status: 'rejected', reason: 'stale-revision' });
 });

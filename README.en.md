@@ -43,6 +43,7 @@ npm run asm -- discover
 npm run asm -- scan --adapter claude_code --source laptop-claude --root /absolute/source --store /absolute/store
 npm run asm -- list --query "cache" --store /absolute/store
 npm run asm -- show --id SESSION_ID --store /absolute/store
+npm run asm -- handoff-check --envelope /absolute/handoff.json --store /absolute/store --source laptop-claude --expected-key EVENT_KEY --evidence receipt1 --project project1 --task task1
 npm run asm -- resume --id SESSION_ID --cwd /absolute/project --store /absolute/store
 npm run asm -- export --id SESSION_ID --target codex --out /absolute/new-export --store /absolute/store
 npm run asm -- backup --out /absolute/new-backup --store /absolute/store
@@ -53,6 +54,8 @@ npm run asm -- restore --dir /absolute/new-backup --out /absolute/new-store
 Use the store ID returned by `list` as `SESSION_ID`. The default store is `.asm` in the current directory; explicit paths are recommended. Source and store cannot contain each other. Parse errors exit with 2, command errors with 1; captured raw files are retained. `restore` refuses an existing destination and does not write to native Agent files.
 
 Plugin example: `npm run asm -- adapters --plugin examples/notebook-adapter.mjs`. Plugins are explicitly loaded trusted JavaScript, not sandboxed code.
+
+`handoff-check` validates a local v1 handoff against a trusted event key, the current reviewed evidence reference, and a locally authorized store and source. Pass both `--project` and `--task` to restrict access to one task. Pass `--seen-key` for each receipt already recorded by the caller. The JSON result reports archive availability and whether a native resume plan is worth requesting. It contains no conversation content, native paths, or commands. See the [event handoff contract](docs/06-event-handoff-and-swarm-interop-2026-11-23.md).
 
 ## Provenance and contribution
 

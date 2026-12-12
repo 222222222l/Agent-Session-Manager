@@ -61,6 +61,47 @@ export interface StoredSession {
   captureId: string;
   document: SessionDocument;
 }
+export interface HandoffRequest {
+  projectRef: string;
+  taskId: string;
+  lastReviewedEvidenceRef: string;
+  artifactRefs: readonly string[];
+  expiry: string;
+}
+export interface HandoffEnvelope extends HandoffRequest {
+  schemaVersion: 1;
+  sessionId: string;
+  sourceId: string;
+  originRevision: string;
+  capabilities: { read: true; resumePlan: boolean };
+  unknowns: string[];
+  idempotencyKey: string;
+}
+/** Local authorization and event state supplied independently of the envelope. */
+export interface HandoffScope {
+  sourceId: string;
+  projectTask?: { projectRef: string; taskId: string };
+  currentEvidenceRef: string;
+  expectedKey: string;
+  seenKeys?: readonly string[];
+}
+type HandoffRejection =
+  | 'invalid-envelope-file' | 'unsupported-version' | 'invalid-envelope'
+  | 'invalid-local-scope' | 'checksum-mismatch' | 'event-key-mismatch'
+  | 'scope-mismatch' | 'evidence-mismatch' | 'expired' | 'store-unavailable'
+  | 'session-unavailable' | 'capture-unavailable' | 'stale-revision'
+  | 'archive-object-unavailable' | 'archive-checksum-mismatch';
+type HandoffResumeBlocker =
+  | 'resume-capability-unavailable' | 'adapter-unavailable' | 'adapter-version-changed'
+  | 'native-source-unavailable' | 'native-source-changed';
+export type HandoffCheckResult =
+  | { status: 'rejected'; reason: HandoffRejection }
+  | { status: 'duplicate'; reason: 'already-seen' }
+  | {
+      status: 'accepted';
+      historyAvailable: true;
+      resume: { suggested: true } | { suggested: false; reason: HandoffResumeBlocker };
+    };
 export interface ArchiveCatalog {
   schemaVersion: 1;
   sources: SourceConfig[];

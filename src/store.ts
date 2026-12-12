@@ -8,19 +8,20 @@ import { searchableText, type SourceConfig, type Capture, type StoredSession, ty
 export class SessionStore {
   readonly root: string;
   private readonly db: DatabaseSync;
-  constructor(root: string) {
+  constructor(root: string, { readOnly = false }: { readOnly?: boolean } = {}) {
     if (existsSync(path.join(root, '.asm-incomplete'))) throw new Error('Incomplete publication; do not open as a manager store');
-    mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (!readOnly) mkdirSync(root, { recursive: true, mode: 0o700 });
     // Match fs.promises.realpath used by scanning; the JS fallback can retain
     // Windows 8.3 aliases and make one directory appear to be two distinct roots.
     this.root = realpathSync.native(root);
     const file = path.join(this.root, 'index.sqlite');
-    if (existsSync(file) && lstatSync(file).isSymbolicLink()) throw new Error('Index must not be a symlink');
-    this.db = new DatabaseSync(file);
+    if ((readOnly || existsSync(file)) && !lstatSync(file).isFile()) throw new Error('Index must be a regular file');
+    this.db = new DatabaseSync(file, { readOnly });
     try {
       const version = Number(this.db.prepare('PRAGMA user_version').get()!.user_version);
       if (version !== 0 && version !== 1) throw new Error(`Unsupported store schema ${version}; upgrade application first`);
       if (version === 0) {
+        if (readOnly) throw new Error('Read-only checks need an initialized store');
         if (Number(this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table'").get()!.n)) throw new Error('Refusing to initialize an unrecognized database');
         this.db.exec(`BEGIN;
           CREATE TABLE sources (id TEXT PRIMARY KEY, json TEXT NOT NULL);
@@ -30,8 +31,11 @@ export class SessionStore {
           PRAGMA user_version=1;
           COMMIT;`);
       }
-      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
-      chmodSync(file, 0o600);
+      this.db.exec('PRAGMA busy_timeout=5000;');
+      if (!readOnly) {
+        this.db.exec('PRAGMA journal_mode=WAL;');
+        chmodSync(file, 0o600);
+      }
     } catch (error) { this.db.close(); throw error; }
   }
   close(): void { this.db.close(); }

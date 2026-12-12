@@ -43,6 +43,8 @@ npm run asm -- discover
 npm run asm -- scan --adapter claude_code --source laptop-claude --root /absolute/source --store /absolute/store
 npm run asm -- list --query "cache" --store /absolute/store
 npm run asm -- show --id SESSION_ID --store /absolute/store
+npm run asm -- handoff --id SESSION_ID --project project1 --task task1 --evidence receipt1 --artifact build1 --expiry 2030-01-01T00:00:00.000Z --store /absolute/store
+npm run asm -- handoff-check --envelope /absolute/handoff.json --store /absolute/store --source laptop-claude --expected-key EVENT_KEY --evidence receipt1 --project project1 --task task1
 npm run asm -- resume --id SESSION_ID --cwd /absolute/project --store /absolute/store
 npm run asm -- export --id SESSION_ID --target codex --out /absolute/new-export --store /absolute/store
 npm run asm -- backup --out /absolute/new-backup --store /absolute/store
@@ -71,3 +73,13 @@ npm run asm -- restore --dir /absolute/new-backup --out /absolute/new-store
 跨Agent转换可能丢失工具、检查点、推理和厂商状态；使用前检查损失报告。适配器应提交脱敏最小样本、产品版本、预期语义与测试，不提交真实会话或令牌。
 
 [整合契约](docs/04-integration-contract.md) · [适配器与升级](docs/05-adapters-and-upgrades.md) · [存储调研](docs/02-session-storage.md) · [开发计划](docs/03-development-plan.md)
+
+### ASM-SW1 只读交接
+
+`handoff` 校验已归档原文后输出 v1 JSON，只传会话与来源 ID、原文摘要、指定的项目、任务、证据和产物引用以及能力与未知项。引用请用无敏感信息的短 ID。UTC 到期时间须精确到毫秒。重复导出相同修订和参数得到相同幂等键。接收方仍须检查时间、权限和证据；本命令不提交数据、不启动原生会话。
+
+### 本地核对交接
+
+`handoff-check` 从本地文件读取 v1 信封。`EVENT_KEY` 取自接收方信任的事件引用，`--evidence` 由接收方从当前审核记录独立确认。`--store` 与 `--source` 必填，由本机授权配置指定。`--project` 与 `--task` 成对传入以限定任务，只有获准查看整个来源时才可以同时省略。重复传入 `--seen-key` 可用调用方已有的处理记录跳过重复事件。
+
+成功或重复时退出码为 0，拒绝时退出码为 2。输出是供本地查看的状态和原因码。归档可读时，获授权用户可用信封中的 `sessionId` 在本机运行 `show`。若建议续接，用户可另行运行 `resume` 生成计划。原生工具、模型及工作目录是否可用仍需检查。见[事件交接契约](docs/06-event-handoff-and-swarm-interop-2026-11-23.md)。

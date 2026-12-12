@@ -4,6 +4,7 @@ import { lstat, open, readdir, realpath, mkdir, writeFile, rename, rm, mkdtemp }
 import path from 'node:path';
 
 export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+export class ObjectChecksumMismatch extends Error {}
 export function hash(data: Uint8Array | string): string { return createHash('sha256').update(data).digest('hex'); }
 export function identity(...parts: string[]): string { return hash(JSON.stringify(parts)); }
 export function inside(root: string, candidate: string): boolean {
@@ -74,7 +75,7 @@ export async function putObject(root: string, bytes: Buffer): Promise<string> {
 export async function readObject(root: string, digest: string): Promise<Buffer> {
   assertHash(digest);
   const bytes = await readStable(await realpath(root), path.join('objects', digest));
-  if (hash(bytes) !== digest) throw new Error(`Evidence checksum mismatch: ${digest}`);
+  if (hash(bytes) !== digest) throw new ObjectChecksumMismatch(`Evidence checksum mismatch: ${digest}`);
   return bytes;
 }
 export async function assertAbsent(destination: string): Promise<void> {
